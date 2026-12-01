@@ -1,0 +1,11 @@
+{
+  "name": "Mi Inventario al Día",
+  "description": "Tablero de control operativo para pequeños comercios: valor de bodega en COP, flujo de entradas y salidas, y alertas de stock.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
