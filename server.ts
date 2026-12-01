@@ -13,6 +13,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const USERS_FILE = path.resolve(DATA_DIR, 'users.json');
@@ -33,17 +34,31 @@ interface StoredPasswordUser {
   createdAt: string;
 }
 
+interface PasswordResetRecord {
+  email: string;
+  tokenHash: string;
+  expiresAt: number;
+}
+
 interface AuthenticatedRequest extends Request {
   authUser?: AuthUser;
   authToken?: string;
 }
 
 const revokedTokens = new Map<string, number>();
+const passwordResetRecords = new Map<string, PasswordResetRecord>();
 
 function cleanupRevokedTokens() {
   const now = Date.now();
   for (const [k, exp] of revokedTokens.entries()) {
     if (exp <= now) revokedTokens.delete(k);
+  }
+}
+
+function cleanupResetTokens() {
+  const now = Date.now();
+  for (const [k, record] of passwordResetRecords.entries()) {
+    if (record.expiresAt <= now) passwordResetRecords.delete(k);
   }
 }
 
@@ -174,6 +189,34 @@ function hashPassword(password: string, saltHex: string): Buffer {
 
 function isValidEmail(email: string): boolean {
   return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+async function sendPasswordResetEmail(email: string, resetToken: string) {
+  const appUrl = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+  const resetLink = `${appUrl}/reset-password?token=${encodeURIComponent(resetToken)}`;
+
+  // Si configuras RESEND_API_KEY y EMAIL_FROM en Render, envía el correo real
+  if (process.env.RESEND_API_KEY && process.env.EMAIL_FROM) {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: process.env.EMAIL_FROM,
+        to: email,
+        subject: 'Recupera tu contraseña - Mi Inventario al Día',
+        html: `<p>Solicitaste restablecer tu contraseña.</p><p>Usa este enlace (válido por 30 minutos): <a href="${resetLink}">${resetLink}</a></p><p>O ingresa este código en la app: <strong>${resetToken}</strong></p>`,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`Resend error: ${response.status}`);
+    }
+    return;
+  }
+
+  console.log(`[Auth] Password reset requested for ${email}. Token: ${resetToken} | Link: ${resetLink}`);
 }
 
 // Prioritized cascade of valid free-tier Gemini models
@@ -550,6 +593,94 @@ async function startServer() {
     } catch (error) {
       console.error('[Auth] Login error:', error);
       res.status(500).json({ error: 'No se pudo iniciar sesión en este momento.' });
+    }
+  });
+
+  // Auth: Request password recovery by email
+  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+    try {
+      cleanupResetTokens();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+      if (!isValidEmail(rawEmail)) {
+        res.status(400).json({ error: 'Ingresa un correo electrónico válido.' });
+        return;
+      }
+
+      const users = readStoredUsers();
+      const found = users.find((u) => u.email === rawEmail);
+
+      if (found) {
+        const resetToken = crypto.randomBytes(24).toString('hex');
+        const tokenHash = hashTokenId(resetToken);
+        passwordResetRecords.set(tokenHash, {
+          email: found.email,
+          tokenHash,
+          expiresAt: Date.now() + RESET_TOKEN_TTL_MS,
+        });
+        await sendPasswordResetEmail(found.email, resetToken);
+      }
+
+      res.json({
+        ok: true,
+        message:
+          'Si el correo está registrado, enviamos las instrucciones para recuperar tu contraseña.',
+      });
+    } catch (error) {
+      console.error('[Auth] Forgot password error:', error);
+      res.status(500).json({ error: 'No se pudo procesar la recuperación en este momento.' });
+    }
+  });
+
+  // Auth: Reset password using recovery token
+  app.post('/api/auth/reset-password', (req: Request, res: Response) => {
+    try {
+      cleanupResetTokens();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+      if (!rawToken) {
+        res.status(400).json({ error: 'El código o enlace de recuperación no es válido.' });
+        return;
+      }
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        res
+          .status(400)
+          .json({ error: 'La nueva contraseña debe tener entre 8 y 128 caracteres.' });
+        return;
+      }
+
+      const tokenHash = hashTokenId(rawToken);
+      const record = passwordResetRecords.get(tokenHash);
+      if (!record || record.expiresAt <= Date.now()) {
+        res.status(400).json({ error: 'El código de recuperación expiró o no es válido.' });
+        return;
+      }
+
+      const users = readStoredUsers();
+      const userIndex = users.findIndex((u) => u.email === record.email);
+      if (userIndex === -1) {
+        passwordResetRecords.delete(tokenHash);
+        res.status(404).json({ error: 'No se encontró la cuenta asociada.' });
+        return;
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashPassword(newPassword, salt).toString('hex');
+      users[userIndex] = {
+        ...users[userIndex],
+        salt,
+        passwordHash,
+      };
+      writeStoredUsers(users);
+      passwordResetRecords.delete(tokenHash);
+
+      res.json({ ok: true, message: 'Contraseña actualizada. Ya puedes iniciar sesión.' });
+    } catch (error) {
+      console.error('[Auth] Reset password error:', error);
+      res.status(500).json({ error: 'No se pudo restablecer la contraseña.' });
     }
   });
 
