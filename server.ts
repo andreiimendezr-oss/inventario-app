@@ -1,11 +1,11 @@
-const Type = { STRING:'STRING', NUMBER:'STRING', OBJECT:'STRING'};
+const Type = { STRING: 'STRING', NUMBER: 'STRING', OBJECT: 'STRING' };
 import 'dotenv/config';
 import crypto from 'crypto';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, type Content, type FunctionDeclaration } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,7 +21,7 @@ interface AuthUser {
   id: string;
   email: string;
   name: string;
-  provider: 'password' | 'google';
+  provider: 'password';
 }
 
 interface StoredPasswordUser {
@@ -38,29 +38,10 @@ interface AuthenticatedRequest extends Request {
   authToken?: string;
 }
 
-interface PendingOAuthState {
-  redirectUri: string;
-  targetOrigin: string;
-  expiresAt: number;
-}
-
-interface PendingOAuthTicket {
-  user: AuthUser;
-  expiresAt: number;
-}
-
-const pendingOAuthStates = new Map<string, PendingOAuthState>();
-const pendingOAuthTickets = new Map<string, PendingOAuthTicket>();
 const revokedTokens = new Map<string, number>();
 
-function cleanupAuthMaps() {
+function cleanupRevokedTokens() {
   const now = Date.now();
-  for (const [k, v] of pendingOAuthStates.entries()) {
-    if (v.expiresAt <= now) pendingOAuthStates.delete(k);
-  }
-  for (const [k, v] of pendingOAuthTickets.entries()) {
-    if (v.expiresAt <= now) pendingOAuthTickets.delete(k);
-  }
   for (const [k, exp] of revokedTokens.entries()) {
     if (exp <= now) revokedTokens.delete(k);
   }
@@ -112,14 +93,14 @@ function verifySessionToken(token: string): { user: AuthUser; exp: number } | nu
       uid?: string;
       email?: string;
       name?: string;
-      provider?: 'password' | 'google';
+      provider?: 'password';
       exp?: number;
     };
     if (
       !parsed.uid ||
       !parsed.email ||
       !parsed.name ||
-      (parsed.provider !== 'password' && parsed.provider !== 'google') ||
+      parsed.provider !== 'password' ||
       typeof parsed.exp !== 'number' ||
       parsed.exp <= Date.now()
     ) {
@@ -193,54 +174,6 @@ function hashPassword(password: string, saltHex: string): Buffer {
 
 function isValidEmail(email: string): boolean {
   return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-}
-
-function resolveAllowedOrigin(candidateOrigin?: unknown): string {
-  const envAppUrl = process.env.APP_URL;
-  const normalizedEnvUrl =
-    envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envAppUrl)
-      ? envAppUrl.replace(/\/+$/, '')
-      : null;
-
-  if (typeof candidateOrigin === 'string') {
-    const clean = candidateOrigin.trim().replace(/\/+$/, '');
-    if (
-      /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(clean) ||
-      /^http:\/\/(localhost|127\.0\.0\.1):3000$/i.test(clean) ||
-      (normalizedEnvUrl && clean === normalizedEnvUrl)
-    ) {
-      return clean;
-    }
-  }
-
-  return normalizedEnvUrl ?? `http://localhost:${PORT}`;
-}
-
-function renderOAuthCallbackHtml(payload: Record<string, unknown>, targetOrigin: string): string {
-  const safePayload = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const safeOrigin = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
-  return `<!doctype html>
-<html lang="es">
-  <head>
-    <meta charset="utf-8" />
-    <title>Autenticación con Google</title>
-  </head>
-  <body style="font-family: system-ui, sans-serif; padding: 24px; color: #0f172a;">
-    <p>Completando inicio de sesión con Google...</p>
-    <script>
-      (function () {
-        var payload = ${safePayload};
-        var targetOrigin = ${safeOrigin};
-        if (window.opener) {
-          window.opener.postMessage(payload, targetOrigin);
-          window.close();
-        } else {
-          window.location.href = '/';
-        }
-      })();
-    </script>
-  </body>
-</html>`;
 }
 
 // Prioritized cascade of valid free-tier Gemini models
@@ -627,194 +560,11 @@ async function startServer() {
 
   // Auth: Logout (revoke active Bearer token)
   app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    cleanupAuthMaps();
+    cleanupRevokedTokens();
     if (req.authToken) {
       revokedTokens.set(hashTokenId(req.authToken), Date.now() + SESSION_TTL_MS);
     }
     res.json({ ok: true });
-  });
-
-  // Google OAuth 2.0: Generate authorization URL for popup
-  app.get('/api/auth/google/url', (req: Request, res: Response) => {
-    cleanupAuthMaps();
-    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-    const origin = resolveAllowedOrigin(req.query.origin);
-    const redirectUri = `${origin}/auth/callback`;
-
-    if (!clientId || !clientSecret) {
-      res.status(503).json({
-        error:
-          'El inicio de sesión con Google aún no está configurado en el servidor (faltan GOOGLE_CLIENT_ID y GOOGLE_CLIENT_SECRET).',
-        missingConfig: true,
-        callbackUrl: redirectUri,
-      });
-      return;
-    }
-
-    const state = crypto.randomBytes(24).toString('hex');
-    pendingOAuthStates.set(state, {
-      redirectUri,
-      targetOrigin: origin,
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    });
-
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: 'openid email profile',
-      state,
-      prompt: 'select_account',
-    });
-
-    res.json({
-      url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
-    });
-  });
-
-  // Google OAuth 2.0: Popup callback route
-  app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
-    cleanupAuthMaps();
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
-    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
-
-    const pending = state ? pendingOAuthStates.get(state) : undefined;
-    if (state) pendingOAuthStates.delete(state);
-
-    const targetOrigin = pending?.targetOrigin ?? resolveAllowedOrigin();
-
-    if (!pending || pending.expiresAt <= Date.now()) {
-      res
-        .status(400)
-        .send(
-          renderOAuthCallbackHtml(
-            { type: 'GOOGLE_AUTH_ERROR', error: 'La solicitud de Google expiró o no es válida.' },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    if (oauthError || !code) {
-      res.send(
-        renderOAuthCallbackHtml(
-          {
-            type: 'GOOGLE_AUTH_ERROR',
-            error:
-              oauthError === 'access_denied'
-                ? 'Se canceló el inicio de sesión con Google.'
-                : 'No se recibió autorización válida de Google.',
-          },
-          targetOrigin
-        )
-      );
-      return;
-    }
-
-    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-    if (!clientId || !clientSecret) {
-      res
-        .status(503)
-        .send(
-          renderOAuthCallbackHtml(
-            { type: 'GOOGLE_AUTH_ERROR', error: 'Credenciales de Google no configuradas.' },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    try {
-      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          code,
-          client_id: clientId,
-          client_secret: clientSecret,
-          redirect_uri: pending.redirectUri,
-          grant_type: 'authorization_code',
-        }),
-      });
-
-      const tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
-      if (!tokenRes.ok || !tokenJson.access_token) {
-        res.send(
-          renderOAuthCallbackHtml(
-            { type: 'GOOGLE_AUTH_ERROR', error: 'No se pudo validar el acceso con Google.' },
-            targetOrigin
-          )
-        );
-        return;
-      }
-
-      const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-      });
-
-      const profile = (await profileRes.json()) as {
-        sub?: string;
-        email?: string;
-        email_verified?: boolean;
-        name?: string;
-      };
-
-      if (!profileRes.ok || !profile.sub || !profile.email || profile.email_verified === false) {
-        res.send(
-          renderOAuthCallbackHtml(
-            { type: 'GOOGLE_AUTH_ERROR', error: 'No se pudo obtener un correo verificado de Google.' },
-            targetOrigin
-          )
-        );
-        return;
-      }
-
-      const cleanSub = String(profile.sub).replace(/[^a-zA-Z0-9_-]/g, '');
-      const cleanEmail = String(profile.email).trim().toLowerCase();
-      const cleanName = String(profile.name || cleanEmail.split('@')[0] || 'Usuario').slice(0, 80);
-
-      const authUser: AuthUser = {
-        id: `google_${cleanSub}`,
-        email: cleanEmail,
-        name: cleanName,
-        provider: 'google',
-      };
-
-      const ticket = crypto.randomBytes(24).toString('hex');
-      pendingOAuthTickets.set(ticket, {
-        user: authUser,
-        expiresAt: Date.now() + 2 * 60 * 1000,
-      });
-
-      res.send(renderOAuthCallbackHtml({ type: 'GOOGLE_AUTH_SUCCESS', ticket }, targetOrigin));
-    } catch (error) {
-      console.error('[Auth] Google callback error:', error);
-      res.send(
-        renderOAuthCallbackHtml(
-          { type: 'GOOGLE_AUTH_ERROR', error: 'Error de conexión al verificar la cuenta de Google.' },
-          targetOrigin
-        )
-      );
-    }
-  });
-
-  // Google OAuth 2.0: Exchange one-time ticket for Bearer session token
-  app.post('/api/auth/google/exchange', (req: Request, res: Response) => {
-    cleanupAuthMaps();
-    const ticket = typeof req.body?.ticket === 'string' ? req.body.ticket.trim() : '';
-    const record = ticket ? pendingOAuthTickets.get(ticket) : undefined;
-    if (ticket) pendingOAuthTickets.delete(ticket);
-
-    if (!record || record.expiresAt <= Date.now()) {
-      res.status(401).json({ error: 'El acceso con Google expiró. Intenta nuevamente.' });
-      return;
-    }
-
-    const token = signSessionToken(record.user);
-    res.json({ token, user: record.user });
   });
 
   app.post('/api/assistant', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
