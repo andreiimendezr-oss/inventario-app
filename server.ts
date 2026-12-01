@@ -1,3 +1,4 @@
+const Type = { STRING:'STRING', NUMBER:'STRING', OBJECT:'STRING'};
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
